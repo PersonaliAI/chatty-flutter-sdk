@@ -1,6 +1,6 @@
 name: chatty_flutter
 description: "Official Flutter SDK for Chatty AI chatbots — chat widget, floating launcher, theming, markdown/LaTeX rendering."
-version: 0.0.3
+version: 0.1.0
 homepage: https://github.com/PersonaliAI/chatty-flutter-sdk
 
 environment:
@@ -17,6 +17,9 @@ dependencies:
   # content-type value object, already a transitive dep of http but imported
   # directly here so pub's dependency resolution stays explicit.
   http_parser: ^4.1.2
+  # Cross-platform file abstraction (works on Android, iOS, Desktop, and Web
+  # without importing dart:io).
+  cross_file: ^0.3.4
   # Persists the per-bot/per-host session id across app restarts — same
   # purpose as chatty-android-sdk's SharedPreferences-backed ChattySession.
   shared_preferences: ^2.5.5
@@ -51,6 +54,9 @@ dependencies:
   # page's getUserMedia()/geolocation calls, reflect-only same as the other
   # SDKs' native WebView integrations.
   webview_flutter_android: ^4.14.1
+  # iOS/macOS WebKitWebViewController APIs (allowsInlineMediaPlayback,
+  # mediaTypesRequiringUserAction, setOnPlatformPermissionRequest).
+  webview_flutter_wkwebview: ^3.16.0
   # ChattyEmbedScreen's offline detection/retry screen.
   connectivity_plus: ^7.3.1
 

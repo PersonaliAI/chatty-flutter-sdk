@@ -1,10 +1,10 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:emoji_picker_flutter/emoji_picker_flutter.dart' as ep;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:permission_handler/permission_handler.dart' as ph;
 import 'package:record/record.dart';
@@ -13,6 +13,7 @@ import 'chatty_api.dart';
 import 'chatty_controller.dart';
 import 'chatty_design_tokens.dart';
 import 'chatty_markdown.dart';
+import 'file_image_stub.dart' if (dart.library.io) 'file_image_io.dart';
 
 /// Full Chatty chat screen: header (with notification/clear-chat
 /// actions), message list, conversation starters, typing indicator, and
@@ -25,7 +26,16 @@ class ChattyChatScreen extends StatefulWidget {
   final String baseUrl;
   final String? host;
   final String hostKey;
+  final String? visitorTimezone;
   final void Function(ChattyMessage message)? onMessage;
+
+  /// Optional externally managed [ChattyController] (e.g. to call `identify()`
+  /// / `logout()` / `registerPushToken()` from the host screen, or for testing).
+  final ChattyController? controller;
+
+  /// Optional custom [http.Client] forwarded to the internally created
+  /// [ChattyController] when [controller] is not supplied.
+  final http.Client? httpClient;
 
   /// Called when the header's notification-bell button is tapped (only shown
   /// once POST_NOTIFICATIONS/notification permission is already granted —
@@ -58,7 +68,10 @@ class ChattyChatScreen extends StatefulWidget {
     this.baseUrl = chattyDefaultBaseUrl,
     this.host,
     this.hostKey = 'app',
+    this.visitorTimezone,
     this.onMessage,
+    this.controller,
+    this.httpClient,
     this.onNotificationBellPress,
     this.onClose,
     this.enableVoiceNotes = true,
@@ -71,10 +84,11 @@ class ChattyChatScreen extends StatefulWidget {
 }
 
 class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBindingObserver {
-  late final ChattyController _controller;
+  late ChattyController _controller;
+  late bool _ownsController;
   final _inputController = TextEditingController();
   final _scrollController = ScrollController();
-  final _recorder = AudioRecorder();
+  AudioRecorder? _recorder;
 
   bool _showEmojiPicker = false;
   bool _showAttachMenu = false;
@@ -89,26 +103,63 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
   @override
   void initState() {
     super.initState();
-    _controller = ChattyController(
-      botId: widget.botId,
-      baseUrl: widget.baseUrl,
-      host: widget.host,
-      hostKey: widget.hostKey,
-      onMessage: widget.onMessage,
-    )..addListener(_onControllerChanged);
+    _attachController();
     WidgetsBinding.instance.addObserver(this);
     _refreshPermissions();
+  }
+
+  void _attachController() {
+    if (widget.controller != null) {
+      _controller = widget.controller!;
+      _ownsController = false;
+    } else {
+      _controller = ChattyController(
+        botId: widget.botId,
+        baseUrl: widget.baseUrl,
+        host: widget.host,
+        hostKey: widget.hostKey,
+        visitorTimezone: widget.visitorTimezone,
+        onMessage: widget.onMessage,
+        httpClient: widget.httpClient,
+      );
+      _ownsController = true;
+    }
+    _controller.addListener(_onControllerChanged);
+  }
+
+  void _detachController() {
+    _controller.removeListener(_onControllerChanged);
+    if (_ownsController) {
+      _controller.dispose();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ChattyChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final controllerSwapped = oldWidget.controller != widget.controller;
+    final configChanged = _ownsController &&
+        (oldWidget.botId != widget.botId ||
+            oldWidget.baseUrl != widget.baseUrl ||
+            oldWidget.host != widget.host ||
+            oldWidget.hostKey != widget.hostKey);
+    if (controllerSwapped || configChanged) {
+      _detachController();
+      _attachController();
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _controller.removeListener(_onControllerChanged);
-    _controller.dispose();
+    _detachController();
     _inputController.dispose();
     _scrollController.dispose();
     _recordingTimer?.cancel();
-    _recorder.dispose();
+    final rec = _recorder;
+    if (rec != null) {
+      unawaited(rec.dispose().catchError((_) {}));
+    }
     super.dispose();
   }
 
@@ -120,15 +171,19 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
   }
 
   Future<void> _refreshPermissions() async {
-    final mic = await ph.Permission.microphone.status;
-    final notif = await ph.Permission.notification.status;
-    final loc = await ph.Permission.locationWhenInUse.status;
-    if (!mounted) return;
-    setState(() {
-      _micGranted = mic.isGranted;
-      _notificationsGranted = notif.isGranted;
-      _locationGranted = loc.isGranted;
-    });
+    try {
+      final mic = await ph.Permission.microphone.status;
+      final notif = await ph.Permission.notification.status;
+      final loc = await ph.Permission.locationWhenInUse.status;
+      if (!mounted) return;
+      setState(() {
+        _micGranted = mic.isGranted;
+        _notificationsGranted = notif.isGranted;
+        _locationGranted = loc.isGranted;
+      });
+    } catch (_) {
+      // Unsupported platform (e.g. web/tests without plugin channel) — leave false.
+    }
   }
 
   void _onControllerChanged() {
@@ -136,7 +191,7 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
     setState(() {});
     if (_controller.messages.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
+        if (mounted && _scrollController.hasClients) {
           _scrollController.animateTo(
             _scrollController.position.maxScrollExtent,
             duration: const Duration(milliseconds: 200),
@@ -148,16 +203,17 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
   }
 
   Future<void> _startRecording() async {
-    final dir = Directory.systemTemp;
-    final path = '${dir.path}/chatty_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+    final recorder = _recorder ??= AudioRecorder();
+    final path = chattyTempVoiceRecordingPath();
     try {
-      await _recorder.start(const RecordConfig(encoder: AudioEncoder.aacLc), path: path);
+      await recorder.start(const RecordConfig(encoder: AudioEncoder.aacLc), path: path);
+      if (!mounted) return;
       setState(() {
         _recordingSeconds = 0;
         _isRecording = true;
       });
       _recordingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-        setState(() => _recordingSeconds++);
+        if (mounted) setState(() => _recordingSeconds++);
       });
     } catch (_) {
       // mic busy/unavailable — silently no-op rather than crash the composer
@@ -167,31 +223,30 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
   Future<void> _stopRecordingAndTranscribe() async {
     _recordingTimer?.cancel();
     final seconds = _recordingSeconds;
-    setState(() => _isRecording = false);
+    if (mounted) setState(() => _isRecording = false);
     String? path;
     try {
-      path = await _recorder.stop();
+      path = await _recorder?.stop();
     } catch (_) {
       // too-short recording etc — just skip transcription
     }
     if (path == null || seconds < 1) return;
-    final text = await _controller.transcribeVoiceNote(File(path), 'audio/mp4');
+    final text = await _controller.transcribeVoiceNote(XFile(path), 'audio/mp4');
     if (text != null && text.isNotEmpty && mounted) {
-      setState(() {
-        _inputController.text = _inputController.text.isEmpty ? text : '${_inputController.text} $text';
-      });
+      _inputController.text =
+          _inputController.text.isEmpty ? text : '${_inputController.text} $text';
     }
   }
 
   void _send() {
     final text = _inputController.text;
-    if (text.trim().isEmpty) return;
-    _controller.sendText(text);
+    if (text.trim().isEmpty || _controller.sending) return;
     _inputController.clear();
     setState(() {
       _showEmojiPicker = false;
       _showAttachMenu = false;
     });
+    unawaited(_controller.sendTextStream(text));
   }
 
   Future<void> _pickAndSendImage(ImageSource source) async {
@@ -199,7 +254,7 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
     final picked = await ImagePicker().pickImage(source: source, imageQuality: 90);
     if (picked == null) return;
     final mime = picked.mimeType ?? 'image/jpeg';
-    await _controller.sendImage(File(picked.path), mime);
+    await _controller.sendImage(picked, mime);
   }
 
   Future<void> _pickAndSendDocument() async {
@@ -209,14 +264,20 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
       allowedExtensions: const ['pdf', 'doc', 'docx', 'txt'],
     );
     final file = files.isNotEmpty ? files.first : null;
-    if (file?.path == null) return;
-    final mime = switch (file!.extension) {
+    if (file == null) return;
+    final mime = switch (file.extension?.toLowerCase()) {
       'pdf' => 'application/pdf',
       'doc' => 'application/msword',
       'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       _ => 'text/plain',
     };
-    await _controller.sendImage(File(file.path!), mime);
+    final bytes = await file.readAsBytes();
+    await _controller.sendImageBytes(
+      bytes,
+      filename: file.name,
+      mimeType: mime,
+      previewUrl: file.path,
+    );
   }
 
   // Matches the web widget exactly: drops a Google Maps link into the
@@ -229,10 +290,9 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
         locationSettings: const LocationSettings(accuracy: LocationAccuracy.medium),
       );
       final link = 'https://www.google.com/maps?q=${pos.latitude},${pos.longitude}';
-      setState(() {
-        _inputController.text =
-            _inputController.text.isEmpty ? '📍 My location: $link' : '${_inputController.text} 📍 $link';
-      });
+      if (!mounted) return;
+      _inputController.text =
+          _inputController.text.isEmpty ? '📍 My location: $link' : '${_inputController.text} 📍 $link';
     } catch (_) {
       // location unavailable — no-op
     }
@@ -272,13 +332,20 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
       );
     }
 
+    // Show the typing indicator only while waiting for the first token (not when
+    // streaming text is already appearing in the assistant placeholder bubble).
+    final hasEmptyStreamingPlaceholder = _controller.sending &&
+        _controller.messages.isNotEmpty &&
+        _controller.messages.last.role == ChattyRole.assistant &&
+        _controller.messages.last.text.isEmpty;
+    final visibleMessages = hasEmptyStreamingPlaceholder
+        ? _controller.messages.sublist(0, _controller.messages.length - 1)
+        : _controller.messages;
+    final showTypingBubble = _controller.sending &&
+        (visibleMessages.isEmpty || visibleMessages.last.role == ChattyRole.user);
+
     return Container(
       color: t.containerBg,
-      // SafeArea keeps the header clear of the status bar on edge-to-edge
-      // hosts (a no-op otherwise) — applied here rather than by each caller
-      // so a direct full-screen embed and ChattyLauncher's dialog panel both
-      // get it right automatically instead of depending on the caller to
-      // remember it.
       child: SafeArea(
         child: Column(
           children: [
@@ -287,13 +354,17 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
               child: ListView.separated(
                 controller: _scrollController,
                 padding: const EdgeInsets.all(16),
-                itemCount: _controller.messages.length + (_controller.sending ? 1 : 0),
+                itemCount: visibleMessages.length + (showTypingBubble ? 1 : 0),
                 separatorBuilder: (_, __) => const SizedBox(height: 16),
                 itemBuilder: (context, index) {
-                  if (index >= _controller.messages.length) {
-                    return _TypingBubble(t: t, avatarIcon: _controller.theme?.avatarIcon, avatarUrl: _controller.theme?.avatarUrl);
+                  if (index >= visibleMessages.length) {
+                    return _TypingBubble(
+                      t: t,
+                      avatarIcon: _controller.theme?.avatarIcon,
+                      avatarUrl: _controller.theme?.avatarUrl,
+                    );
                   }
-                  final msg = _controller.messages[index];
+                  final msg = visibleMessages[index];
                   return _Bubble(
                     message: msg,
                     t: t,
@@ -304,9 +375,11 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
                 },
               ),
             ),
-            if ((_controller.theme?.conversationStarters.isNotEmpty ?? false) && _controller.messages.length <= 1)
+            if ((_controller.theme?.conversationStarters.isNotEmpty ?? false) &&
+                _controller.messages.length <= 1)
               _buildStarters(t),
-            if (_controller.aiPaused) _Banner('A human agent has taken over this conversation.', const Color(0xFFFEF3C7)),
+            if (_controller.aiPaused)
+              const _Banner('A human agent has taken over this conversation.', Color(0xFFFEF3C7)),
             if (_controller.error != null) _Banner(_controller.error!, const Color(0xFFFEE2E2)),
             _buildComposer(context, t, inputBarBg, inputBarText, inputBarIconTint, sendBtnBg, sendBtnText),
             if (_controller.theme?.hideBranding != true)
@@ -334,7 +407,11 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
       decoration: BoxDecoration(
         color: gradientOverride ? null : t.headerBg,
         gradient: gradientOverride
-            ? const LinearGradient(colors: chattyGradientGlowHeaderColors, begin: Alignment.topLeft, end: Alignment.bottomRight)
+            ? const LinearGradient(
+                colors: chattyGradientGlowHeaderColors,
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              )
             : null,
       ),
       child: Row(
@@ -348,7 +425,14 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
               alignment: Alignment.center,
               child: (_controller.theme?.logoUrl?.isNotEmpty ?? false)
                   ? ClipOval(
-                      child: Image.network(_controller.theme!.logoUrl!, width: 34, height: 34, fit: BoxFit.cover),
+                      child: Image.network(
+                        _controller.theme!.logoUrl!,
+                        width: 34,
+                        height: 34,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) =>
+                            Icon(chattyAvatarIcon(_controller.theme?.avatarIcon), color: t.headerText, size: 24),
+                      ),
                     )
                   : Icon(chattyAvatarIcon(_controller.theme?.avatarIcon), color: t.headerText, size: 24),
             ),
@@ -370,7 +454,10 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
                   children: [
                     const _PulsingDot(color: Color(0xFF22C55E)),
                     const SizedBox(width: 4),
-                    Text('Online · replies instantly', style: TextStyle(color: t.headerText.withValues(alpha: 0.7), fontSize: 10)),
+                    Text(
+                      'Online · replies instantly',
+                      style: TextStyle(color: t.headerText.withValues(alpha: 0.7), fontSize: 10),
+                    ),
                   ],
                 ),
               ],
@@ -410,7 +497,7 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
         children: [
           for (final starter in _controller.theme!.conversationStarters)
             OutlinedButton(
-              onPressed: () => _controller.sendText(starter),
+              onPressed: _controller.sending ? null : () => unawaited(_controller.sendTextStream(starter)),
               style: OutlinedButton.styleFrom(
                 foregroundColor: t.userBubbleBg,
                 side: BorderSide(color: t.userBubbleBg.withValues(alpha: 0.4)),
@@ -512,7 +599,11 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
               child: Row(
                 children: [
                   IconButton(
-                    icon: Icon(Icons.emoji_emotions_outlined, size: 20, color: inputBarIconTint ?? const Color(0xFF9CA3AF)),
+                    icon: Icon(
+                      Icons.emoji_emotions_outlined,
+                      size: 20,
+                      color: inputBarIconTint ?? const Color(0xFF9CA3AF),
+                    ),
                     constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                     padding: EdgeInsets.zero,
                     onPressed: () => setState(() {
@@ -521,7 +612,11 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
                     }),
                   ),
                   IconButton(
-                    icon: Icon(Icons.attach_file, size: 20, color: inputBarIconTint ?? const Color(0xFF9CA3AF)),
+                    icon: Icon(
+                      Icons.attach_file,
+                      size: 20,
+                      color: inputBarIconTint ?? const Color(0xFF9CA3AF),
+                    ),
                     constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                     padding: EdgeInsets.zero,
                     onPressed: () => setState(() {
@@ -536,19 +631,26 @@ class _ChattyChatScreenState extends State<ChattyChatScreen> with WidgetsBinding
                       icon: Icon(
                         _isRecording ? Icons.stop : Icons.mic,
                         size: 20,
-                        color: _isRecording ? const Color(0xFFEF4444) : (inputBarIconTint ?? const Color(0xFF9CA3AF)),
+                        color: _isRecording
+                            ? const Color(0xFFEF4444)
+                            : (inputBarIconTint ?? const Color(0xFF9CA3AF)),
                       ),
                       constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                       padding: EdgeInsets.zero,
                       onPressed: _isRecording ? _stopRecordingAndTranscribe : _startRecording,
                     ),
                   const Spacer(),
-                  _SendButton(
-                    style: _controller.theme?.sendButtonStyle,
-                    accent: sendBtnBg,
-                    textColor: sendBtnText,
-                    enabled: _inputController.text.trim().isNotEmpty,
-                    onPressed: _send,
+                  ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _inputController,
+                    builder: (context, value, _) {
+                      return _SendButton(
+                        style: _controller.theme?.sendButtonStyle,
+                        accent: sendBtnBg,
+                        textColor: sendBtnText,
+                        enabled: value.text.trim().isNotEmpty && !_controller.sending,
+                        onPressed: _send,
+                      );
+                    },
                   ),
                 ],
               ),
@@ -572,6 +674,45 @@ IconData chattyAvatarIcon(String? avatarIcon) => switch (avatarIcon) {
       'user' => Icons.person,
       _ => Icons.chat_bubble, // "logo" (no logoUrl), "custom" (no avatarUrl), or null
     };
+
+bool _isRemoteImageUrl(String url) {
+  final lower = url.trim().toLowerCase();
+  return lower.startsWith('https://') ||
+      lower.startsWith('http://') ||
+      lower.startsWith('blob:') ||
+      lower.startsWith('data:');
+}
+
+Widget _buildMessageAttachmentImage(String fileUrl) {
+  Widget fallback(BuildContext context, Object error, StackTrace? stackTrace) {
+    return Container(
+      width: 160,
+      height: 120,
+      color: const Color(0x14000000),
+      alignment: Alignment.center,
+      child: const Icon(Icons.broken_image_outlined, size: 28, color: Color(0xFF9CA3AF)),
+    );
+  }
+
+  return ClipRRect(
+    borderRadius: BorderRadius.circular(10),
+    child: _isRemoteImageUrl(fileUrl)
+        ? Image.network(
+            fileUrl,
+            width: 160,
+            height: 120,
+            fit: BoxFit.cover,
+            errorBuilder: fallback,
+          )
+        : chattyBuildLocalImage(
+            fileUrl,
+            width: 160,
+            height: 120,
+            fit: BoxFit.cover,
+            errorBuilder: fallback,
+          ),
+  );
+}
 
 class _PulsingDot extends StatefulWidget {
   final Color color;
@@ -640,7 +781,12 @@ class _AttachMenu extends StatelessWidget {
   final VoidCallback onPhotoLibrary;
   final VoidCallback onDocuments;
   final VoidCallback? onLocation;
-  const _AttachMenu({required this.onCamera, required this.onPhotoLibrary, required this.onDocuments, this.onLocation});
+  const _AttachMenu({
+    required this.onCamera,
+    required this.onPhotoLibrary,
+    required this.onDocuments,
+    this.onLocation,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -682,7 +828,13 @@ class _SendButton extends StatelessWidget {
   final Color textColor;
   final bool enabled;
   final VoidCallback onPressed;
-  const _SendButton({required this.style, required this.accent, required this.textColor, required this.enabled, required this.onPressed});
+  const _SendButton({
+    required this.style,
+    required this.accent,
+    required this.textColor,
+    required this.enabled,
+    required this.onPressed,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -692,6 +844,7 @@ class _SendButton extends StatelessWidget {
         return _iconButton(Icons.send, RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)), onTap);
       case 'label':
         return ElevatedButton.icon(
+          key: const Key('chatty_send_button'),
           onPressed: onTap,
           icon: const Icon(Icons.send, size: 14),
           label: const Text('Send', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
@@ -720,6 +873,7 @@ class _SendButton extends StatelessWidget {
         color: enabled ? accent : accent.withValues(alpha: 0.4),
         shape: shape,
         child: InkWell(
+          key: const Key('chatty_send_button'),
           customBorder: shape,
           onTap: onTap,
           child: Icon(icon, size: 16, color: textColor),
@@ -735,7 +889,13 @@ class _Bubble extends StatelessWidget {
   final String? avatarIcon;
   final String? avatarUrl;
   final bool showSenderTag;
-  const _Bubble({required this.message, required this.t, this.avatarIcon, this.avatarUrl, required this.showSenderTag});
+  const _Bubble({
+    required this.message,
+    required this.t,
+    this.avatarIcon,
+    this.avatarUrl,
+    required this.showSenderTag,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -752,7 +912,10 @@ class _Bubble extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                if (!isUser) ...[_BotAvatar(avatarIcon: avatarIcon, avatarUrl: avatarUrl, t: t), const SizedBox(width: 8)],
+                if (!isUser) ...[
+                  _BotAvatar(avatarIcon: avatarIcon, avatarUrl: avatarUrl, t: t),
+                  const SizedBox(width: 8),
+                ],
                 Flexible(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -783,11 +946,7 @@ class _Bubble extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (message.fileUrl != null)
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: Image.network(message.fileUrl!, width: 160, height: 120, fit: BoxFit.cover),
-                              ),
+                            if (message.fileUrl != null) _buildMessageAttachmentImage(message.fileUrl!),
                             if (message.text.isNotEmpty)
                               isUser
                                   ? Text(message.text, style: TextStyle(color: t.userBubbleText, fontSize: 13))
@@ -821,7 +980,10 @@ class _TypingBubble extends StatelessWidget {
         _BotAvatar(avatarIcon: avatarIcon, avatarUrl: avatarUrl, t: t),
         const SizedBox(width: 8),
         Container(
-          decoration: BoxDecoration(color: t.botBubbleBg, borderRadius: chattyBubbleShape(t.botBubbleRadius, isUser: false)),
+          decoration: BoxDecoration(
+            color: t.botBubbleBg,
+            borderRadius: chattyBubbleShape(t.botBubbleRadius, isUser: false),
+          ),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           child: const _TypingDots(),
         ),
@@ -860,7 +1022,11 @@ class _TypingDotsState extends State<_TypingDots> with SingleTickerProviderState
               padding: const EdgeInsets.symmetric(horizontal: 2),
               child: Opacity(
                 opacity: opacity,
-                child: Container(width: 6, height: 6, decoration: const BoxDecoration(color: Color(0xFF9CA3AF), shape: BoxShape.circle)),
+                child: Container(
+                  width: 6,
+                  height: 6,
+                  decoration: const BoxDecoration(color: Color(0xFF9CA3AF), shape: BoxShape.circle),
+                ),
               ),
             );
           }),
@@ -885,7 +1051,14 @@ class _BotAvatar extends StatelessWidget {
         color: t.headerText.withValues(alpha: 0.08),
         alignment: Alignment.center,
         child: (avatarUrl?.isNotEmpty ?? false)
-            ? Image.network(avatarUrl!, width: 28, height: 28, fit: BoxFit.cover)
+            ? Image.network(
+                avatarUrl!,
+                width: 28,
+                height: 28,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) =>
+                    Icon(chattyAvatarIcon(avatarIcon), size: 16, color: t.botBubbleText),
+              )
             : Icon(chattyAvatarIcon(avatarIcon), size: 16, color: t.botBubbleText),
       ),
     );

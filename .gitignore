@@ -20,6 +20,7 @@ migrate_working_dir/
 .vscode/
 
 # Flutter/Dart/Pub related
+chatty_flutter/pubspec.lock
 **/doc/api/
 .dart_tool/
 **/.dart_tool/

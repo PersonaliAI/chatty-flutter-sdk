@@ -4,12 +4,13 @@
 
 **Official Flutter SDK for [Chatty](https://github.com/PersonaliAI/chatty) AI chatbots — Web Widget Parity via Script Method & 100% Native Flutter UI.**
 
-Drop a fully functional, on-brand support chat into any Flutter app in minutes. Supports both the **Script Method** (`ChattyEmbedScreen` for guaranteed 1:1 web widget parity) and **Native Components** (`ChattyChatScreen` and `ChattyLauncher` with CommonMark, GFM tables, and LaTeX equations).
+Drop a fully functional, on-brand support chat into any Flutter app in minutes. Supports both the **Script Method** (`ChattyEmbedScreen` & `ChattyVoiceScreen` for guaranteed 1:1 web widget parity) and **Native Components** (`ChattyChatScreen`, `ChattyLauncher`, and `ChattyController` with CommonMark, GFM tables, and LaTeX equations).
 
+[![CI](https://github.com/PersonaliAI/chatty-flutter-sdk/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Flutter](https://img.shields.io/badge/Flutter-%2302569B.svg?logo=flutter&logoColor=white)](#requirements)
+[![Flutter](https://img.shields.io/badge/Flutter-%2302569B.svg?logo=flutter&logoColor=white)](#install)
 
-[Install](#install) · [Quick start](#quick-start) · [Permissions](#permissions-architecture) · [API reference](#api-reference)
+[Install](#install) · [Quick start](#quick-start) · [LiveKit voice](#livekit-voice) · [Permissions](#permissions-architecture) · [API reference](#api-reference)
 
 </div>
 
@@ -19,11 +20,12 @@ Drop a fully functional, on-brand support chat into any Flutter app in minutes. 
 
 | | |
 |---|---|
-| **Script Method (100% Web Widget Parity)** | `ChattyEmbedScreen` hosts the exact production web widget (`/embed/{botId}`) in a hardened WebView with voice recording, file upload, AI search, CSAT, OEM font isolation (`textZoom: 100`), and raw alert suppression. |
-| **Native Components Alternative** | `ChattyChatScreen` and `ChattyLauncher` render every bubble, avatar, and input with real Flutter widgets. |
-| **Real CommonMark & LaTeX Math** | Supports GitHub-flavored Markdown (tables, strikethrough, blockquotes, code blocks with copy) and LaTeX equations (`$inline$` and `$$block$$`). |
+| **Script Method (100% Web Widget Parity)** | `ChattyEmbedScreen` and `ChattyVoiceScreen` host the exact production web widget (`/embed/{botId}`) in a hardened WebView with voice recording, file upload, AI search, CSAT, OEM font isolation (`textZoom: 100`), fail-closed navigation, and raw alert suppression. |
+| **Native Components Alternative** | `ChattyChatScreen`, `ChattyLauncher`, and `ChattyController` render every bubble, avatar, and composer with native Flutter widgets and live SSE streaming. |
+| **Credentialed Visitor Identity & Push** | First-class support for `POST /api/widget/identity` (`X-Chatty-Visitor`), `identify()`, `logout()`, `registerPushToken()`, `submitFeedback()`, and `submitCsat()`. |
+| **Real CommonMark & LaTeX Math** | Supports GitHub-flavored Markdown (tables with ragged-row protection, strikethrough, blockquotes, code blocks with copy, safe URL allowlist) and LaTeX equations (`$inline$` and `$$block$$`). |
 | **"Reflect, Never Request" Permissions** | The SDK never prompts unsolicited OS dialogs. It reflects existing permissions and fires contextual callbacks (`onMicPermissionNeeded`, `onLocationPermissionNeeded`, `onRequestNotificationPermission`). |
-| **Automatic Dashboard Theming** | Resolves the bot's theme tokens, colors, corner radii, and conversation starters automatically from the Chatty API. |
+| **Automatic Dashboard Theming** | Resolves the bot's theme tokens, per-section `color_scheme` overrides, corner radii, and conversation starters automatically from the Chatty API. |
 
 ---
 
@@ -85,7 +87,7 @@ class SupportScreen extends StatelessWidget {
 
 ### Option B: Floating Launcher (`ChattyLauncher`)
 
-A floating action button that opens a chat dialog:
+A floating action button (`ChattyPosition.bottomEnd` or `ChattyPosition.bottomStart`) that opens a full-screen chat dialog:
 
 ```dart
 import 'package:chatty_flutter/chatty_flutter.dart';
@@ -96,12 +98,12 @@ class AppRoot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
+    return const Stack(
       children: [
         // Your main app screen
-        const ChattyLauncher(
+        ChattyLauncher(
           botId: 'YOUR_BOT_ID',
-          position: ChattyPosition.bottomRight,
+          position: ChattyPosition.bottomEnd,
         ),
       ],
     );
@@ -127,6 +129,52 @@ class NativeChatScreen extends StatelessWidget {
     );
   }
 }
+```
+
+---
+
+## LiveKit voice
+
+### Drop-in Voice Agent UI (`ChattyVoiceScreen`)
+
+```dart
+import 'package:chatty_flutter/chatty_flutter.dart';
+import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
+
+class VoiceSupportScreen extends StatelessWidget {
+  const VoiceSupportScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: SafeArea(
+        child: ChattyVoiceScreen(
+          botId: 'YOUR_BOT_ID',
+          onMicPermissionNeeded: () async {
+            await Permission.microphone.request();
+          },
+          onClose: () => Navigator.of(context).pop(),
+        ),
+      ),
+    );
+  }
+}
+```
+
+### Custom LiveKit Client (`ChattyClient`)
+
+```dart
+final client = ChattyClient('YOUR_BOT_ID');
+final identity = await client.ensureIdentity();
+final voiceToken = await client.createVoiceToken(
+  identity.sessionId,
+  participantName: 'Visitor',
+  visitorTimezone: 'America/New_York',
+  roomNonce: 'nonce-1',
+  voiceLanguage: 'en-US',
+);
+// Connect voiceToken.serverUrl and voiceToken.participantToken with livekit_client
 ```
 
 ---
@@ -174,7 +222,7 @@ This SDK strictly adheres to the **"Reflect, Never Request"** contract. It never
 
 ## Markdown & LaTeX Math
 
-`ChattyMarkdown` renders CommonMark + GFM (tables, strikethrough, blockquotes, code blocks with copy) and LaTeX equations (`$inline$` and `$$block$$`):
+`ChattyMarkdown` renders CommonMark + GFM (tables, strikethrough, blockquotes, code blocks with copy) and LaTeX equations (`$inline$` and `$$block$$`), while allowing only safe link schemes (`https:`, `http:`, `mailto:`):
 
 ```dart
 import 'package:chatty_flutter/chatty_flutter.dart';
@@ -209,6 +257,9 @@ Widget buildEquation() {
 |---|---|---|
 | `botId` | `String` | **Required.** Your Chatty bot ID. |
 | `baseUrl` | `String` | Base widget URL (defaults to `https://chatty.personaliai.com`). |
+| `apiBaseUrl` | `String?` | Optional override for the widget API host used to fetch pre-paint loading theme tokens. |
+| `voiceOnly` | `bool` | Opens the standalone LiveKit voice-agent UI (`false` by default). |
+| `topInset` / `bottomInset` | `double?` | Optional safe-area inset overrides forwarded to the embed page. |
 | `onReady` | `VoidCallback?` | Called when the web widget finishes loading and React hydrates. |
 | `onMessage` | `VoidCallback?` | Called whenever the assistant or agent sends a reply. |
 | `onClose` | `VoidCallback?` | Called when the visitor taps close or completes CSAT. |
@@ -216,18 +267,27 @@ Widget buildEquation() {
 | `onMicPermissionNeeded` | `VoidCallback?` | Called when visitor taps the mic and `RECORD_AUDIO` is not yet granted. |
 | `onLocationPermissionNeeded` | `VoidCallback?` | Called when visitor selects Location and location permission is not yet granted. |
 
+### `ChattyLauncher`
+
+| Parameter | Type | Description |
+|---|---|---|
+| `botId` | `String` | **Required.** Your Chatty bot ID. |
+| `baseUrl` | `String` | Widget API base URL (defaults to `https://api.chatty.personaliai.com`). |
+| `embedBaseUrl` | `String?` | Optional override for the embed web page host. |
+| `position` | `ChattyPosition` | `ChattyPosition.bottomEnd` (default) or `ChattyPosition.bottomStart`. |
+| `color` | `Color?` | Optional solid launcher color override. |
+| `onRequestNotificationPermission` / `onMicPermissionNeeded` / `onLocationPermissionNeeded` | Callbacks | Forwarded to `ChattyEmbedScreen`. |
+
+### `ChattyClient` & `ChattyController`
+
+- `ensureIdentity({identityToken, newConversation})` / `identify(identityToken)` / `logout()` — credentialed visitor sessions (`X-Chatty-Visitor`).
+- `sendMessageStream(sessionId, text, {onToken, onDone, onPaused, visitorTimezone})` & `sendMessage(...)` — SSE streaming + non-streaming fallback.
+- `sendMedia(...)`, `sendMediaBytes(...)`, `transcribe(...)`, `transcribeBytes(...)` — cross-platform (Mobile/Desktop/Web) media upload and STT.
+- `createVoiceToken(sessionId, {participantName, visitorTimezone, roomNonce, voiceLanguage})`, `resetVoiceSession(sessionId)`, `getVoiceConfig()` — LiveKit voice helpers.
+- `registerPushToken({sessionId, externalId, subscriptionId, platform, channel, metadata})`, `submitFeedback(sessionId, rating)`, `submitCsat(sessionId, rating, {comment})`.
+
 ---
 
 ## License
 
 MIT License. Copyright (c) PersonaliAI.
-
-## LiveKit voice
-
-Call `ChattyClient(botId).createVoiceToken(sessionId)` and connect the result
-with the official `livekit_client` package. `ChattyEmbedScreen` already
-includes the complete widget voice UI and real-time transcript for hosts that
-prefer zero native LiveKit setup.
-
-For a standalone screen, use `ChattyVoiceScreen(botId: "…")`; it loads the
-same official LiveKit UI in voice-only mode.

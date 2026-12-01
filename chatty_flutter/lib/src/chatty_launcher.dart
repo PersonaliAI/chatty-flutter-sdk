@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 
 import 'chatty_api.dart';
 import 'chatty_chat_screen.dart' show chattyAvatarIcon;
-import 'chatty_embed_screen.dart';
 import 'chatty_design_tokens.dart';
+import 'chatty_embed_screen.dart';
 
 enum ChattyPosition { bottomStart, bottomEnd }
 
@@ -20,7 +20,16 @@ enum ChattyPosition { bottomStart, bottomEnd }
 /// ```
 class ChattyLauncher extends StatefulWidget {
   final String botId;
+
+  /// Widget API base URL (defaults to [chattyDefaultBaseUrl]). For self-hosted
+  /// deployments where the embed page and API share a host, this is also
+  /// forwarded to [ChattyEmbedScreen] unless [embedBaseUrl] is set explicitly.
   final String baseUrl;
+
+  /// Optional override for the embed web page host (defaults to
+  /// [chattyDefaultEmbedBaseUrl] when [baseUrl] is the hosted API default, or
+  /// [baseUrl] otherwise).
+  final String? embedBaseUrl;
   final String? host;
   final ChattyPosition position;
   final Color? color;
@@ -40,6 +49,7 @@ class ChattyLauncher extends StatefulWidget {
     super.key,
     required this.botId,
     this.baseUrl = chattyDefaultBaseUrl,
+    this.embedBaseUrl,
     this.host,
     this.position = ChattyPosition.bottomEnd,
     this.color,
@@ -63,15 +73,29 @@ class _ChattyLauncherState extends State<ChattyLauncher> {
   // fixed glyph, matching web's own launcher (which reads avatarIconType too).
   String? _avatarIcon;
 
+  String get _resolvedEmbedBaseUrl => widget.embedBaseUrl ??
+      (widget.baseUrl != chattyDefaultBaseUrl ? widget.baseUrl : chattyDefaultEmbedBaseUrl);
+
   @override
   void initState() {
     super.initState();
     _loadTheme();
   }
 
+  @override
+  void didUpdateWidget(covariant ChattyLauncher oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.botId != widget.botId ||
+        oldWidget.baseUrl != widget.baseUrl ||
+        oldWidget.host != widget.host) {
+      _loadTheme();
+    }
+  }
+
   Future<void> _loadTheme() async {
+    final client = ChattyClient(widget.botId, baseUrl: widget.baseUrl, host: widget.host);
     try {
-      final theme = await ChattyClient(widget.botId, baseUrl: widget.baseUrl, host: widget.host).getTheme();
+      final theme = await client.getTheme();
       if (!mounted) return;
       setState(() {
         _designId = chattyNormalizeWidgetStyle(theme.widgetStyle);
@@ -81,6 +105,8 @@ class _ChattyLauncherState extends State<ChattyLauncher> {
       });
     } catch (_) {
       // keep the fallback design — a failed theme fetch shouldn't block the button from rendering
+    } finally {
+      client.close();
     }
   }
 
@@ -99,8 +125,10 @@ class _ChattyLauncherState extends State<ChattyLauncher> {
           backgroundColor: tokens.containerBg,
           body: ChattyEmbedScreen(
             botId: widget.botId,
+            baseUrl: _resolvedEmbedBaseUrl,
+            apiBaseUrl: widget.baseUrl,
             onMessage: () {
-              if (!_open) setState(() => _unread++);
+              if (!_open && mounted) setState(() => _unread++);
             },
             onClose: () => Navigator.of(context).pop(),
             onRequestNotificationPermission: widget.onRequestNotificationPermission,
@@ -124,9 +152,6 @@ class _ChattyLauncherState extends State<ChattyLauncher> {
     final isGradient = widget.color == null && launcherOverride?.bg == null && _designId == 'gradient-glow';
     final shape = chattyLauncherShape(_rawWidgetStyle);
     final radius = shape.toBorderRadius(isBottomEnd: widget.position == ChattyPosition.bottomEnd);
-    // web's launcher icon is a crisp vector line icon (Lucide's
-    // MessageCircle by default, or whatever avatarIconType the bot owner
-    // picked), not a raw platform emoji glyph.
     final iconTint = chattyParseColor(launcherOverride?.text) ?? Colors.white;
     final launcherIcon = chattyAvatarIcon(_avatarIcon);
 
@@ -145,7 +170,11 @@ class _ChattyLauncherState extends State<ChattyLauncher> {
                 borderRadius: radius,
                 boxShadow: [BoxShadow(color: tokens.launcherShadow, blurRadius: 20, offset: const Offset(0, 6))],
                 gradient: isGradient
-                    ? const LinearGradient(colors: chattyGradientGlowHeaderColors, begin: Alignment.topLeft, end: Alignment.bottomRight)
+                    ? const LinearGradient(
+                        colors: chattyGradientGlowHeaderColors,
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                      )
                     : null,
                 color: isGradient ? null : resolvedColor,
               ),

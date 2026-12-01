@@ -35,6 +35,10 @@ jobs:
         working-directory: chatty_flutter
         run: flutter analyze
 
+      - name: Test SDK
+        working-directory: chatty_flutter
+        run: flutter test
+
       - name: Build example APK
         working-directory: chatty_flutter_example
         run: |

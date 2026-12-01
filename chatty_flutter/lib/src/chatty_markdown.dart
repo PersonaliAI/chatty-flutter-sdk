@@ -1,4 +1,3 @@
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_math_fork/flutter_math.dart' as fm;
@@ -7,11 +6,20 @@ import 'package:url_launcher/url_launcher.dart';
 
 /// Real CommonMark + GFM (tables, strikethrough) rendering for chat replies,
 /// plus LaTeX equation support ($inline$ / $$block$$) — matches web's
-/// react-markdown + remark-gfm + remark-math/rehype-katex feature set (minus
-/// syntax highlighting, which web's own CodeBlock doesn't do either — see
-/// chatty/packages/chatty-react/src/ChatWidgetCore.tsx). Mirrors
-/// chatty-android-sdk's ChattyMarkdown.kt (commonmark-java + jlatexmath ->
-/// package:markdown + flutter_math_fork here).
+/// react-markdown + remark-gfm + remark-math/rehype-katex feature set.
+
+const Set<String> _allowedLinkSchemes = {'https', 'http', 'mailto'};
+
+/// Returns true only when [raw] parses as a URI whose scheme is explicitly
+/// allowlisted (`https`, `http`, or `mailto`). Rejects `javascript:`, `data:`,
+/// `file:`, `intent:`, and malformed URLs.
+bool chattyIsAllowedUrl(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return false;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || !uri.hasScheme) return false;
+  return _allowedLinkSchemes.contains(uri.scheme.toLowerCase());
+}
 
 class ChattyMathSpan {
   final String latex;
@@ -57,7 +65,17 @@ class ChattyMarkdown extends StatelessWidget {
   final Color color;
   final double fontSize;
 
-  const ChattyMarkdown(this.text, {super.key, required this.color, this.fontSize = 13});
+  /// Optional handler invoked when a user taps a link with an allowlisted
+  /// scheme (`https`, `http`, `mailto`). Defaults to `launchUrl`.
+  final void Function(Uri uri)? onLinkTap;
+
+  const ChattyMarkdown(
+    this.text, {
+    super.key,
+    required this.color,
+    this.fontSize = 13,
+    this.onLinkTap,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -67,15 +85,21 @@ class ChattyMarkdown extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        for (final node in nodes) _block(node, mathSpans, color, fontSize),
+        for (final node in nodes) _block(node, mathSpans, color, fontSize, onLinkTap),
       ],
     );
   }
 }
 
-Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontSize) {
+Widget _block(
+  md.Node node,
+  List<_MathSpan> mathSpans,
+  Color color,
+  double fontSize,
+  void Function(Uri uri)? onLinkTap,
+) {
   if (node is! md.Element) {
-    return _inlineText(node, mathSpans, color, fontSize);
+    return _inlineText(node, mathSpans, color, fontSize, onLinkTap);
   }
   final children = node.children ?? const <md.Node>[];
   switch (node.tag) {
@@ -96,8 +120,10 @@ Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontS
                 span.latex,
                 mathStyle: fm.MathStyle.display,
                 textStyle: TextStyle(fontSize: fontSize, color: color),
-                onErrorFallback: (e) => Text('\$\$${span.latex}\$\$',
-                    style: TextStyle(fontSize: fontSize, color: color, fontFamily: 'monospace')),
+                onErrorFallback: (e) => Text(
+                  '\$\$${span.latex}\$\$',
+                  style: TextStyle(fontSize: fontSize, color: color, fontFamily: 'monospace'),
+                ),
               ),
             );
           }
@@ -105,7 +131,7 @@ Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontS
       }
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 2),
-        child: _InlineRich(children, mathSpans, color, fontSize),
+        child: _InlineRich(children, mathSpans, color, fontSize, onLinkTap: onLinkTap),
       );
     case 'h1':
     case 'h2':
@@ -116,7 +142,14 @@ Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontS
       final scale = switch (node.tag) { 'h1' => 1.4, 'h2' => 1.3, 'h3' => 1.15, _ => 1.05 };
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 2),
-        child: _InlineRich(children, mathSpans, color, fontSize * scale, bold: true),
+        child: _InlineRich(
+          children,
+          mathSpans,
+          color,
+          fontSize * scale,
+          bold: true,
+          onLinkTap: onLinkTap,
+        ),
       );
     case 'ul':
       return Column(
@@ -124,7 +157,7 @@ Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontS
         mainAxisSize: MainAxisSize.min,
         children: [
           for (final li in children.whereType<md.Element>())
-            _listItemRow('•', li, mathSpans, color, fontSize),
+            _listItemRow('•', li, mathSpans, color, fontSize, onLinkTap),
         ],
       );
     case 'ol':
@@ -134,7 +167,7 @@ Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontS
         mainAxisSize: MainAxisSize.min,
         children: [
           for (final li in children.whereType<md.Element>())
-            _listItemRow('${n++}.', li, mathSpans, color, fontSize),
+            _listItemRow('${n++}.', li, mathSpans, color, fontSize, onLinkTap),
         ],
       );
     case 'blockquote':
@@ -151,7 +184,8 @@ Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontS
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    for (final c in children) _block(c, mathSpans, color.withValues(alpha: 0.75), fontSize),
+                    for (final c in children)
+                      _block(c, mathSpans, color.withValues(alpha: 0.75), fontSize, onLinkTap),
                   ],
                 ),
               ),
@@ -165,7 +199,7 @@ Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontS
       final code = (codeEl?.textContent ?? node.textContent).replaceAll(RegExp(r'\n$'), '');
       return _CodeBlock(lang: lang, code: code, fontSize: fontSize);
     case 'table':
-      return _MarkdownTable(node, mathSpans, color, fontSize);
+      return _MarkdownTable(node, mathSpans, color, fontSize, onLinkTap: onLinkTap);
     case 'hr':
       return Container(
         margin: const EdgeInsets.symmetric(vertical: 6),
@@ -176,12 +210,21 @@ Widget _block(md.Node node, List<_MathSpan> mathSpans, Color color, double fontS
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
-        children: [for (final c in children) _block(c, mathSpans, color, fontSize)],
+        children: [
+          for (final c in children) _block(c, mathSpans, color, fontSize, onLinkTap),
+        ],
       );
   }
 }
 
-Widget _listItemRow(String marker, md.Element item, List<_MathSpan> mathSpans, Color color, double fontSize) {
+Widget _listItemRow(
+  String marker,
+  md.Element item,
+  List<_MathSpan> mathSpans,
+  Color color,
+  double fontSize,
+  void Function(Uri uri)? onLinkTap,
+) {
   return Padding(
     padding: const EdgeInsets.only(bottom: 2),
     child: Row(
@@ -195,7 +238,10 @@ Widget _listItemRow(String marker, md.Element item, List<_MathSpan> mathSpans, C
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
-            children: [for (final c in item.children ?? const []) _block(c, mathSpans, color, fontSize)],
+            children: [
+              for (final c in item.children ?? const <md.Node>[])
+                _block(c, mathSpans, color, fontSize, onLinkTap),
+            ],
           ),
         ),
       ],
@@ -203,8 +249,14 @@ Widget _listItemRow(String marker, md.Element item, List<_MathSpan> mathSpans, C
   );
 }
 
-Widget _inlineText(md.Node node, List<_MathSpan> mathSpans, Color color, double fontSize) {
-  return _InlineRich([node], mathSpans, color, fontSize);
+Widget _inlineText(
+  md.Node node,
+  List<_MathSpan> mathSpans,
+  Color color,
+  double fontSize,
+  void Function(Uri uri)? onLinkTap,
+) {
+  return _InlineRich([node], mathSpans, color, fontSize, onLinkTap: onLinkTap);
 }
 
 class _MarkdownTable extends StatelessWidget {
@@ -212,33 +264,76 @@ class _MarkdownTable extends StatelessWidget {
   final List<_MathSpan> mathSpans;
   final Color color;
   final double fontSize;
-  const _MarkdownTable(this.table, this.mathSpans, this.color, this.fontSize);
+  final void Function(Uri uri)? onLinkTap;
+
+  const _MarkdownTable(
+    this.table,
+    this.mathSpans,
+    this.color,
+    this.fontSize, {
+    this.onLinkTap,
+  });
 
   @override
   Widget build(BuildContext context) {
     final borderColor = color.withValues(alpha: 0.2);
-    final rows = <TableRow>[];
+    final rawRows = <({bool isHead, List<md.Element> cells})>[];
+
     for (final section in table.children ?? const <md.Node>[]) {
       if (section is! md.Element) continue;
       final isHead = section.tag == 'thead';
       for (final tr in (section.children ?? const <md.Node>[]).whereType<md.Element>()) {
-        rows.add(TableRow(
-          children: [
-            for (final cell in (tr.children ?? const <md.Node>[]).whereType<md.Element>())
-              TableCell(
-                child: Padding(
-                  padding: const EdgeInsets.all(6),
-                  child: _InlineRich(cell.children ?? const [], mathSpans, color, fontSize, bold: isHead),
-                ),
-              ),
-          ],
-        ));
+        final cells = (tr.children ?? const <md.Node>[]).whereType<md.Element>().toList();
+        rawRows.add((isHead: isHead, cells: cells));
       }
     }
+
+    // Pad ragged GFM table rows to a uniform column count so Flutter's Table
+    // never throws an assertion error on irregular row lengths.
+    var maxCols = 0;
+    for (final row in rawRows) {
+      if (row.cells.length > maxCols) maxCols = row.cells.length;
+    }
+    if (rawRows.isEmpty || maxCols == 0) {
+      return const SizedBox.shrink();
+    }
+
+    final rows = <TableRow>[];
+    for (final row in rawRows) {
+      final paddedCells = <Widget>[
+        for (final cell in row.cells)
+          TableCell(
+            child: Padding(
+              padding: const EdgeInsets.all(6),
+              child: _InlineRich(
+                cell.children ?? const [],
+                mathSpans,
+                color,
+                fontSize,
+                bold: row.isHead,
+                onLinkTap: onLinkTap,
+              ),
+            ),
+          ),
+        for (var i = row.cells.length; i < maxCols; i++)
+          const TableCell(
+            child: Padding(
+              padding: EdgeInsets.all(6),
+              child: SizedBox.shrink(),
+            ),
+          ),
+      ];
+      rows.add(TableRow(children: paddedCells));
+    }
+
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Table(
-        border: TableBorder.all(color: borderColor, width: 0.5, borderRadius: BorderRadius.circular(6)),
+        border: TableBorder.all(
+          color: borderColor,
+          width: 0.5,
+          borderRadius: BorderRadius.circular(6),
+        ),
         children: rows,
       ),
     );
@@ -287,7 +382,11 @@ class _CodeBlock extends StatelessWidget {
                 padding: const EdgeInsets.all(10),
                 child: Text(
                   code,
-                  style: TextStyle(color: const Color(0xFF111827), fontFamily: 'monospace', fontSize: fontSize * 0.9),
+                  style: TextStyle(
+                    color: const Color(0xFF111827),
+                    fontFamily: 'monospace',
+                    fontSize: fontSize * 0.9,
+                  ),
                 ),
               ),
             ],
@@ -299,17 +398,35 @@ class _CodeBlock extends StatelessWidget {
 }
 
 /// Inline-level rendering for a list of markdown inline nodes — bold/italic/
-/// code/strikethrough/links/math, flowing as real text via [WidgetSpan] for
-/// math (auto-sized by RichText's own layout, no manual measuring needed —
-/// simpler than the Compose InlineTextContent approach this mirrors).
+/// code/strikethrough/links/math, flowing via [WidgetSpan] for math and safe
+/// clickable links (eliminating per-build [TapGestureRecognizer] leaks).
 class _InlineRich extends StatelessWidget {
   final List<md.Node> nodes;
   final List<_MathSpan> mathSpans;
   final Color color;
   final double fontSize;
   final bool bold;
+  final void Function(Uri uri)? onLinkTap;
 
-  const _InlineRich(this.nodes, this.mathSpans, this.color, this.fontSize, {this.bold = false});
+  const _InlineRich(
+    this.nodes,
+    this.mathSpans,
+    this.color,
+    this.fontSize, {
+    this.bold = false,
+    this.onLinkTap,
+  });
+
+  void _handleLinkTap(String href) {
+    if (!chattyIsAllowedUrl(href)) return;
+    final uri = Uri.tryParse(href.trim());
+    if (uri == null) return;
+    if (onLinkTap != null) {
+      onLinkTap!(uri);
+    } else {
+      launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -355,16 +472,36 @@ class _InlineRich extends StatelessWidget {
             ));
           case 'a':
             final href = n.attributes['href'] ?? '';
-            final linkStyle = style.copyWith(color: const Color(0xFF2563EB), decoration: TextDecoration.underline);
-            result.add(TextSpan(
-              style: linkStyle,
-              children: _spans(n.children ?? const [], linkStyle, context),
-              recognizer: TapGestureRecognizer()
-                ..onTap = () {
-                  final uri = Uri.tryParse(href);
-                  if (uri != null) launchUrl(uri, mode: LaunchMode.externalApplication);
-                },
-            ));
+            if (chattyIsAllowedUrl(href)) {
+              final linkStyle = style.copyWith(
+                color: const Color(0xFF2563EB),
+                decoration: TextDecoration.underline,
+              );
+              // Use WidgetSpan + GestureDetector/MouseRegion instead of allocating
+              // an undisposed TapGestureRecognizer inside StatelessWidget.build().
+              result.add(WidgetSpan(
+                alignment: PlaceholderAlignment.baseline,
+                baseline: TextBaseline.alphabetic,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    onTap: () => _handleLinkTap(href),
+                    child: RichText(
+                      text: TextSpan(
+                        style: linkStyle,
+                        children: _spans(n.children ?? const [], linkStyle, context),
+                      ),
+                    ),
+                  ),
+                ),
+              ));
+            } else {
+              // Blocked scheme (e.g. javascript:, data:, file:): render inert plain text.
+              result.add(TextSpan(
+                style: style,
+                children: _spans(n.children ?? const [], style, context),
+              ));
+            }
           case 'br':
             result.add(const TextSpan(text: '\n'));
           default:
@@ -394,7 +531,7 @@ class _InlineRich extends StatelessWidget {
           ),
         ));
       } else {
-        result.add(TextSpan(text: m.group(0), style: style)); // shouldn't happen, but never silently drop text
+        result.add(TextSpan(text: m.group(0), style: style));
       }
       last = m.end;
     }
