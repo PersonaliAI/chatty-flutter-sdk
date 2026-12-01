@@ -1,6 +1,9 @@
 include: package:flutter_lints/flutter.yaml
 
 analyzer:
+  errors:
+    # Keep package:flutter/material.dart compatibility across Flutter >=3.0.0.
+    deprecated_member_use: ignore
   exclude:
     - build/**
     - android/**

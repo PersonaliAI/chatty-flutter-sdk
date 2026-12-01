@@ -33,7 +33,7 @@ jobs:
 
       - name: Analyze SDK
         working-directory: chatty_flutter
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos
 
       - name: Test SDK
         working-directory: chatty_flutter
